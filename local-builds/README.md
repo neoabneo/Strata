@@ -12,6 +12,7 @@ Every number below was measured by us on the two boxes named, on 2026-12-05 and 
 5810/build-5810-avx2-cuda12-v1.sh        configure, compile, gate, stage and package the AVX2 build and its reader
 5810/deploy-5810-component-v1.sh         put that package where the resolver looks, keeping the old one as a backup
 5810/start-strata.sh                     the flags this instance is started with
+5810/end-strata.sh                       its stop half: drain the instance `launch` named, by that name
 monitor-board-v1.sh / -v2.sh / -v3.sh / -v4.sh  install the patched Monitor over an installed Terminal, md5-guarded
 ```
 
@@ -136,6 +137,24 @@ Not tested: prefill speed, long contexts, this reader answering a picture (the i
 reader is loaded but the CPU path is what serves), and any model other than this quant. Worth knowing: the Terminal's
 update feed is still tracked in `components/.updates/state.json`, so a future feed update can install an official
 engine over this one - the dated backup directory is the way back.
+
+### Starting and stopping the instance on the 5810
+
+Unlike the 3610, this box has no systemd unit for the instance (`systemctl list-unit-files | grep -i strata` finds
+none): it is started by `/home/nw/start-strata.sh`, whose flags are the ones listed at the top of this file.
+`strata launch` names the instance it starts after the model and the context it was given - `launch-iq3_xxs-200k` here
+- so `5810/end-strata.sh` matches it by that name rather than by a pid, which is stale the moment the launcher or the
+terminal holding it closes, and prints `runtime status` first so the operator sees which instance is about to be
+drained. Measured on 2026-12-06 with the instance serving: `status` reported `ready instance
+3fc2a3cb8bd1458a8874e6f0d94ca672 http://127.0.0.1:8080 config/launch verified generation checked`, `stop` returned
+rc=0 with `stopped`, port 8080 closed, no `strata` process remained, and `nvidia-smi` read 0 MiB used on the V100.
+Started again through `start-strata.sh`, `/health` answered `status ok` for `qwen3.8-flash-next-iq3_xxs` and
+`md5sum /proc/4912/exe` was `e14c2b26003f7bcbfa0b531bff1e2047` - the engine built here, so a stop/start cycle does not
+change which component serves. Two things about this pair are worth knowing. A reboot leaves the runtime bookkeeping
+behind saying `stale owner_host_lost` while nothing is running, and `runtime stop` returns that entry to `stopped` too
+(it printed `stopped` and exited 0 with no process to drain). And `start-strata.sh`'s `launch --restart` does not
+restart an instance that is already serving: observed returning rc=0 while the old instance kept serving, which is why
+a live restart goes through `strata runtime restart --profile launch-iq3_xxs-200k`.
 
 ## The picture reader is a different program on each box
 
