@@ -9,9 +9,9 @@ A background thread samples once a second and keeps the last 60 readings of each
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
   the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.
 - Board: the fan controller's own published state - the CPU, DIMM and ambient temperatures its law acts on and the RPM
-  of the fan on the card's header.  Read from the file the controller writes (`/run/fan/state`, or `/sys/p100fan/state`
-  where the law runs in the kernel), so the numbers on the page and the decisions the fan took are comparable.  Absent
-  on a machine that runs no such controller.
+  of every fan it steers (the card's header and the board's SYS1/SYS2/SYS3 headers, matched by name).  Read from the
+  file the controller writes (`/run/fan/state`, or `/sys/p100fan/state` where the law runs in the kernel), so the
+  numbers on the page and the decisions the fan took are comparable.  Absent on a machine that runs no such controller.
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
@@ -534,11 +534,12 @@ class _CpuRamFallback:
 class _BoardController:
     """The board's fan controller, read through the state file it publishes.
 
-    What is offered is what the controller itself steers on: the CPU temperature (both sources it has), the hottest
-    DIMM sensor, the intake air, the card temperature as the controller sees it, and the fan on the card's header - its
-    real RPM plus the gear the firmware is actually running.  On the Dell towers this reads on, those board temperatures
-    exist nowhere else: the firmware refuses PECI and keeps the DIMM and intake sensors behind System Management Mode,
-    so a Monitor that did not read the controller's own file would show numbers the fan never saw.
+    What is offered is what the board's controller itself steers on: the CPU temperature (both sources it has), the
+    hottest DIMM sensor, the intake air, the card temperature as the controller sees it, and the fans on its headers -
+    each one's real RPM, the gear it is asked for and the gear the firmware reports, plus the RPM band that header's
+    firmware nominal table gives it.  On the Dell towers this reads on, those board numbers exist nowhere else: the
+    firmware refuses PECI and keeps the DIMM and intake sensors behind System Management Mode, so a Monitor that did
+    not read the controller's own file would show numbers the fan never saw.
 
     Both controllers publish `key value` lines: the userspace `fan` daemon at `/run/fan/state` and the in-kernel
     `p100fan` law at `/sys/p100fan/state`.  Where the firmware refused the call, or nothing is wired to that index,
@@ -551,6 +552,9 @@ class _BoardController:
              "fail": "board_feed_fails", "age_s": "board_feed_age_s"}
     GEARS = {0: "off", 1: "low", 2: "high", 3: "auto"}
     CARD_HEADER = "HDD1"        # the 5-pin HDD/PCIe header (SMM index 6) the card's cooling rides on
+    # The board's own headers too, matched by the name each controller prints: the two towers index them differently
+    # (the T5810 publishes SYS1/SYS2/SYS3 at 2/3/4, the T3610 at 1/2/3), so the index is read out, never assumed.
+    HEADERS = {CARD_HEADER: "", "SYS1": "_sys1", "SYS2": "_sys2", "SYS3": "_sys3"}
 
     def source(self):
         """The controller whose state file is there, or None when this machine runs neither."""
@@ -571,6 +575,13 @@ class _BoardController:
         n = cls._n(text)
         return n if n is not None and n >= 0 else None
 
+    @classmethod
+    def _band(cls, text):
+        """The firmware's own nominal RPM for a header, as `off/low/high/auto`; the top of it is the fastest that
+        header can run, which is what its RPM chart is scaled to.  A refused reading prints -1 and is dropped."""
+        speeds = [n for n in (cls._n(x) for x in (text or "").split("/")) if n is not None and n > 0]
+        return max(speeds) if speeds else None
+
     def read(self):
         for path in self.PATHS:
             try:
@@ -589,12 +600,14 @@ class _BoardController:
                     out["board_cpu_idx"] = self._n(kv.get("cpu_smm_idx"))
                     for key, name in self.TEMPS.items():
                         out[name] = self._t(kv.get(key))
-                elif f[0] == "hdr" and self.CARD_HEADER in f[1:3]:
+                elif f[0] == "hdr" and len(f) > 2 and f[2] in self.HEADERS:
+                    tag = self.HEADERS[f[2]]
                     kv = dict(zip(f[3::2], f[4::2]))
-                    out["board_fan_idx"] = self._n(f[1])
-                    out["board_fan_rpm"] = self._t(kv.get("tach"))
-                    out["board_fan_gear"] = kv.get("commanded")
-                    out["board_fan_reported"] = self.GEARS.get(self._n(kv.get("status")), kv.get("status"))
+                    out[f"board_fan{tag}_idx"] = self._n(f[1])
+                    out[f"board_fan{tag}_rpm"] = self._t(kv.get("tach"))
+                    out[f"board_fan{tag}_gear"] = kv.get("commanded")
+                    out[f"board_fan{tag}_reported"] = self.GEARS.get(self._n(kv.get("status")), kv.get("status"))
+                    out[f"board_fan{tag}_top"] = self._band(kv.get("nominal"))
             return out
         return {}
 
@@ -741,7 +754,8 @@ class Telemetry:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean",
-                          "board_cpu_temp", "board_dimm_temp", "board_amb_temp", "board_fan_rpm"):
+                          "board_cpu_temp", "board_dimm_temp", "board_amb_temp",
+                          "board_fan_rpm", "board_fan_sys1_rpm", "board_fan_sys2_rpm", "board_fan_sys3_rpm"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._stop.wait(1.0)

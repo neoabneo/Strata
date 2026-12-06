@@ -139,6 +139,9 @@ const METRICS = [
   {key: "dimm", label: "DIMM temp", icon: "memory", unit: "°C", series: "board_dimm_temp", tone: "warn"},
   {key: "amb", label: "Ambient", icon: "activity", unit: "°C", series: "board_amb_temp", tone: "info"},
   {key: "fan", label: "Card fan", icon: "refresh", unit: "rpm", series: "board_fan_rpm", tone: "info"},
+  {key: "sys1", label: "SYS1 fan", icon: "refresh", unit: "rpm", series: "board_fan_sys1_rpm", tone: "info"},
+  {key: "sys2", label: "SYS2 fan", icon: "refresh", unit: "rpm", series: "board_fan_sys2_rpm", tone: "info"},
+  {key: "sys3", label: "SYS3 fan", icon: "refresh", unit: "rpm", series: "board_fan_sys3_rpm", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card"><div class="st-metric">
@@ -526,8 +529,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   }
   spark("sp-disk", h.disk_read_mb);
 
-  // what the board's own fan controller sees - the temperatures its law acts on and the fan on the card's header
+  // what the board's own fan controller sees - the temperatures its law acts on and the fans on its headers
   const boardNote = st.board_source ? "no reading from that sensor" : "no board fan controller running";
+  const fanNote = st.board_source ? "no reading from that header" : boardNote;
   const cpuSeen = [["law", hw.board_cpu_used], ["SMM", hw.board_cpu_temp], ["alt", hw.board_cpu_alt]].filter((p) => p[1] != null);
   const cpuNow = cpuSeen.length ? Math.max(...cpuSeen.map((p) => p[1])) : null;
   setMetric("cpuT", cpuNow == null ? null : fmt(cpuNow), "°C",
@@ -540,12 +544,20 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   setMetric("amb", hw.board_amb_temp == null ? null : fmt(hw.board_amb_temp), "°C",
             hw.board_amb_temp == null ? boardNote : "intake air");
   spark("sp-amb", h.board_amb_temp, 40, true);
-  setMetric("fan", hw.board_fan_rpm == null ? null : fmt(hw.board_fan_rpm), "rpm",
-            hw.board_fan_rpm == null ? boardNote
-            : `${hw.board_mode === "hold" ? "law holds the header" : "firmware owns it"} · asked ${hw.board_fan_gear || "?"}` +
-              ` · running ${hw.board_fan_reported || "?"}` +
-              (hw.board_gpu_temp == null ? "" : ` · card ${fmt(hw.board_gpu_temp)}°`));
-  spark("sp-fan", h.board_fan_rpm, 8500, true);
+  // The card's header and the board's three system headers.  Each chart is scaled to the fastest RPM that header's own
+  // firmware nominal band allows (a header whose readings run past it grows to fit them); the system headers carry
+  // their index because the two towers index them at different numbers.
+  for (const [key, tag] of [["fan", ""], ["sys1", "_sys1"], ["sys2", "_sys2"], ["sys3", "_sys3"]]) {
+    const rpm = hw[`board_fan${tag}_rpm`];
+    const idx = hw[`board_fan${tag}_idx`];
+    const at = tag === "" || idx == null ? "" : `header ${idx} · `;
+    setMetric(key, rpm == null ? null : fmt(rpm), "rpm",
+              rpm == null ? fanNote
+              : `${at}${hw.board_mode === "hold" ? "law holds it" : "firmware owns it"}` +
+                ` · asked ${hw[`board_fan${tag}_gear`] || "?"} · running ${hw[`board_fan${tag}_reported`] || "?"}` +
+                (tag === "" && hw.board_gpu_temp != null ? ` · card ${fmt(hw.board_gpu_temp)}°` : ""));
+    spark(`sp-${key}`, h[`board_fan${tag}_rpm`], hw[`board_fan${tag}_top`], true);
+  }
 
   // context fill: the running request, else the last one
   const ctx = eng.max_context || 0;
