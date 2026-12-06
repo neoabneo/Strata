@@ -12,7 +12,7 @@ Every number below was measured by us on the two boxes named, on 2026-12-05 and 
 5810/build-5810-avx2-cuda12-v1.sh        configure, compile, gate, stage and package the AVX2 build and its reader
 5810/deploy-5810-component-v1.sh         put that package where the resolver looks, keeping the old one as a backup
 5810/start-strata.sh                     the flags this instance is started with
-monitor-board-v1.sh / monitor-board-v2.sh  install the patched Monitor over an installed Terminal, md5-guarded
+monitor-board-v1.sh / -v2.sh / -v3.sh / -v4.sh  install the patched Monitor over an installed Terminal, md5-guarded
 ```
 
 | | 5810 | 3610 |
@@ -162,9 +162,9 @@ built from the same source, flags and compiler as the engine next to it. It is a
 `engine-component.json` lists six files and does not list `strata-vision`, and the Terminal still starts the reader
 from it.
 
-## Monitor patch: `local-builds/monitor-board-v1.sh` and `monitor-board-v2.sh`
+## Monitor patch: `local-builds/monitor-board-v1.sh`, `-v2.sh`, `-v3.sh`, `-v4.sh`
 
-Both install the patched Monitor files (`serve/telemetry.py`, `serve/web/app.js`, and from v2 also the placeholder
+Each installs the patched Monitor files (`serve/telemetry.py`, `serve/web/app.js`, and from v2 also the placeholder
 comment in `serve/web/index.html`) over an installed Terminal: each checks the md5 of every file it is about to replace
 against the exact build the patch is written on, copies the originals into a dated backup directory, and re-compiles
 `telemetry.py` with the Terminal's own Python, restoring the backups and deleting the stale `__pycache__` entry if that
@@ -178,14 +178,66 @@ because the T5810 indexes them 2/3/4 and the T3610 1/2/3 - and publishes each he
 and the RPM band from its firmware nominal table; the Monitor charts every one of them, each scaled to its own band
 top rather than the constant 8500 the card's chart used before.
 
-Checked on the 5810 on 2026-12-06 with its own `fan` daemon and its serving instance: `/metrics` carried
-`board_fan_sys1_rpm`, `board_fan_sys2_rpm` and `board_fan_sys3_rpm` as live readings with 60-sample histories, and the
-page built 15 tiles at one card height (167 px) with every sub-line on one line. The four fan charts were drawn from a
-payload captured off that server. In it the card fan read 1,663 rpm with its 1,632-8,097 rpm stretch visible as a step,
-and the three system fans read 617 / 598 / 607 rpm; none of the four 60-sample series had a hole. At idle a system
-fan's fill measures 4.5-4.7 px of the 32 px chart, because those fans run near 600 rpm of a 6 000 rpm band; the step
-when the law raises them is what the chart is scaled to show.
+v3 adds the CPU header's own fan tile and makes the CPU temperature tile and the chart under it agree. Before it the
+tile showed the hottest reading available while its chart drew the SMM index alone - on the 3610 those were 26 °C and
+19 °C at the same second (package DTS versus SMM index 0). The reader now publishes one `board_cpu_max`, which is the
+reading the controller itself says it steers on where it says so, and otherwise the hottest reading that controller
+has; the tile and `sp-cpuT` both draw it. On the 5810 `board_cpu_max` equals the daemon's published `cpu_used` exactly
+(57 = 57 measured 2026-12-06), so the rule is checked against a controller that states its own choice and against one
+that does not. Its fan row is also one loop now, so the card, CPU1 and SYS1-3 tiles share one sub-line shape and each
+names the index it was published under.
 
-The same reader applied to the T3610's in-kernel law, read from `/sys/p100fan/state` only, gave 545 / 515 / 519 rpm at
-headers 1 / 2 / 3 with its own band (0/600/4260/5260). Nothing was installed or restarted on the 3610: its installed
-Terminal still has v1's four tiles and the pre-v2 reader.
+Measured live from each serving instance on 2026-12-06 after both installs, reading `/metrics` with the key held in a
+variable on the box and never printed:
+
+| | 3610 (`/sys/p100fan/state`, mode `auto`) | 5810 (`/run/fan/state`, mode `hold`) |
+| --- | --- | --- |
+| CPU temp, one number for tile and chart | 26 (SMM index 0 reads 19) | 57 (= the daemon's own `cpu_used`) |
+| DIMM | 32 | 23 |
+| ambient | 13 | no reading (see below) |
+| CPU1 fan | 992 rpm at header 0, band 0/1000/4520/5520 | 999 rpm at header 0, same band |
+| card fan | 2503 rpm at header 6, band 0/1143/5831/6831 | 1461 rpm at header 6, same band |
+| SYS fans | 608 / 591 / 606 at headers 1/2/3, top 5260 | 5046 / 4847 / 5051 at headers 2/3/4, top 6000 |
+
+Every one of those eight board series had a full 60-sample history in both payloads. The 5810's ambient tile reads
+"no reading from that sensor" because its controller publishes `amb -`, and that is the firmware, not a wiring gap:
+`fan census` on that box enumerates every temperature index the SMM interface answers, and only 0 (type 0, CPU) and
+1/2/3 (type 2, memory) carry a value; 4 through 8 report type 255 with no value at all, and the only other entry -
+index 11 - answers the number 2 with type 255, which is a placeholder rather than a room temperature in a case whose
+CPU is reading 46. So `/etc/fan/5810.toml`'s `amb_temp = []` is a measurement, and the tile's note is the honest
+answer on that machine. The 3610 does have ambient: its `amb_temp = [4, 5]` gives 13 °C.
+
+The installs themselves: on the 3610 `monitor-board-v3.sh` rc=0 with the originals in
+`/home/nw/strata-monitor-board-backup-20261206-205524`, then `systemctl restart strata-iq3.service` rc=0 at 20:56:18,
+the instance answering `/health` within ~10 s, and `md5sum /proc/932372/exe` still `a052c8474366f39307c017a456447b35` -
+our AVX1 build, so the restart did not change which engine serves. On the 5810 the same script rc=0 with backups in
+`/home/nw/strata-monitor-board-backup-20261206-205800`, and `strata runtime restart --profile launch-iq3_xxs-200k` rc=0
+("ready instance 42767741b5e34c0584614c7557cdda59"); `md5sum /proc/180925/exe` is
+`e14c2b26003f7bcbfa0b531bff1e2047`, our AVX2 build. `/home/nw/start-strata.sh` on the 5810 was observed not to restart
+a server that is already running - it returned rc=0 and left the old payload serving - which is why the instance
+restart goes through `strata runtime restart`.
+
+What the v2 round measured on the 5810, with its own `fan` daemon and its serving instance: `/metrics` carried
+`board_fan_sys1_rpm`, `board_fan_sys2_rpm` and `board_fan_sys3_rpm` as live readings with 60-sample histories, and the
+page built its then-15 tiles at one card height (167 px) with every sub-line on one line. The four fan charts were
+drawn from a payload captured off that server. In it the card fan read 1,663 rpm with its 1,632-8,097 rpm stretch
+visible as a step, and the three system fans read 617 / 598 / 607 rpm; none of the four 60-sample series had a hole. At
+idle a system fan's fill measures 4.5-4.7 px of the 32 px chart, because those fans run near 600 rpm of a 6 000 rpm
+band; the step when the law raises them is what the chart is scaled to show. The same reader applied to the T3610's
+in-kernel law, read from `/sys/p100fan/state` only, gave 545 / 515 / 519 rpm at headers 1 / 2 / 3 with its own band
+(0/600/4260/5260). Nothing had been installed on the 3610 at that point; the two paragraphs above are what replaced
+that state.
+
+v4 fixes a layout defect the v3 fan row introduced, and it was found by measuring the rendered page rather than by
+reading the code. At the viewport used (`innerWidth` 713 px) the Monitor's grid is two 324.5 px columns, which leaves
+283 px for a tile's sub-line, and the five fan sub-lines needed 389-467 px of text - so every one of them wrapped onto
+a second line and made its whole grid row 185 px against the other eleven cards' 167. A wrapped row stretches the card
+beside it too: the ambient tile measured 185 px while its own text was a single line. v4 keeps every fact and shortens
+the sentence - the owner is `law` or `BIOS`, and the gear readback is printed only where it disagrees with what was
+asked (`low → high`), which is the only case where the two differ. Measured again on the same two payloads: 16 cards,
+all 167 px, every sub-line one line, the hold-mode payload rendering `header 0 · law low · cpu 59°`,
+`header 6 · law low → high · card 48°` and `header 2 · law high`, the auto-mode one `header 0 · BIOS auto · cpu 28°`
+and `header 1 · BIOS auto`. Only `serve/web/app.js` changed, so no instance restart was involved, and that the servers
+are really serving it is `md5sum` of `/web/app.js` fetched from each instance - `ed75e23951c38d185beec8bc39945c0b` on
+both, matching the staged file. Its backups are `/home/nw/strata-monitor-board-backup-20261206-212858` on the 5810 and
+`…-212915` on the 3610.
