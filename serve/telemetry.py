@@ -8,6 +8,10 @@ A background thread samples once a second and keeps the last 60 readings of each
   Silicon GPU sits on the die, so there is no PCIe link.
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
   the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.
+- Board: the fan controller's own published state - the CPU, DIMM and ambient temperatures its law acts on and the RPM
+  of the fan on the card's header.  Read from the file the controller writes (`/run/fan/state`, or `/sys/p100fan/state`
+  where the law runs in the kernel), so the numbers on the page and the decisions the fan took are comparable.  Absent
+  on a machine that runs no such controller.
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
@@ -527,6 +531,74 @@ class _CpuRamFallback:
             return None, None
 
 
+class _BoardController:
+    """The board's fan controller, read through the state file it publishes.
+
+    What is offered is what the controller itself steers on: the CPU temperature (both sources it has), the hottest
+    DIMM sensor, the intake air, the card temperature as the controller sees it, and the fan on the card's header - its
+    real RPM plus the gear the firmware is actually running.  On the Dell towers this reads on, those board temperatures
+    exist nowhere else: the firmware refuses PECI and keeps the DIMM and intake sensors behind System Management Mode,
+    so a Monitor that did not read the controller's own file would show numbers the fan never saw.
+
+    Both controllers publish `key value` lines: the userspace `fan` daemon at `/run/fan/state` and the in-kernel
+    `p100fan` law at `/sys/p100fan/state`.  Where the firmware refused the call, or nothing is wired to that index,
+    they print `-` or `-1`; that is *no reading*, not a cold board, so it becomes None and the sparkline shows a hole."""
+
+    PATHS = ("/run/fan/state", "/sys/p100fan/state")
+    NAMES = {"/run/fan/state": "fan", "/sys/p100fan/state": "p100fan"}
+    TEMPS = {"cpu_smm": "board_cpu_temp", "cpu_alt": "board_cpu_alt", "cpu_used": "board_cpu_used",
+             "dimm": "board_dimm_temp", "amb": "board_amb_temp", "gpu": "board_gpu_temp",
+             "fail": "board_feed_fails", "age_s": "board_feed_age_s"}
+    GEARS = {0: "off", 1: "low", 2: "high", 3: "auto"}
+    CARD_HEADER = "HDD1"        # the 5-pin HDD/PCIe header (SMM index 6) the card's cooling rides on
+
+    def source(self):
+        """The controller whose state file is there, or None when this machine runs neither."""
+        for path in self.PATHS:
+            if os.path.isfile(path):
+                return self.NAMES[path]
+        return None
+
+    @staticmethod
+    def _n(text):
+        try:
+            return int(text)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _t(cls, text):
+        n = cls._n(text)
+        return n if n is not None and n >= 0 else None
+
+    def read(self):
+        for path in self.PATHS:
+            try:
+                lines = open(path).read().splitlines()
+            except OSError:
+                continue
+            out = {}
+            for line in lines:
+                f = line.split()
+                if len(f) < 4:
+                    continue
+                if f[0] == "mode":
+                    out["board_mode"] = f[1]
+                elif "cpu_alt" in f:                       # the line carrying every temperature
+                    kv = dict(zip(f[0::2], f[1::2]))
+                    out["board_cpu_idx"] = self._n(kv.get("cpu_smm_idx"))
+                    for key, name in self.TEMPS.items():
+                        out[name] = self._t(kv.get(key))
+                elif f[0] == "hdr" and self.CARD_HEADER in f[1:3]:
+                    kv = dict(zip(f[3::2], f[4::2]))
+                    out["board_fan_idx"] = self._n(f[1])
+                    out["board_fan_rpm"] = self._t(kv.get("tach"))
+                    out["board_fan_gear"] = kv.get("commanded")
+                    out["board_fan_reported"] = self.GEARS.get(self._n(kv.get("status")), kv.get("status"))
+            return out
+        return {}
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
@@ -549,6 +621,7 @@ class Telemetry:
         except ImportError:
             self.ps = None
         self.fallback = _CpuRamFallback()
+        self.board = _BoardController()
         gpu_name = " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None
         win_amd = None
         if gpu_name is None and amd and os.name == "nt":
@@ -578,6 +651,7 @@ class Telemetry:
             "sockets": _cpu_topology()[0],
             "numa_nodes": _cpu_topology()[1],
             "psutil": self.ps is not None,
+            "board_source": self.board.source(),
         }
         self._disk_prev = None
         self._stop = threading.Event()
@@ -630,6 +704,10 @@ class Telemetry:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        try:
+            s.update(self.board.read())
+        except Exception:  # noqa: BLE001 - a board controller this machine does not run is not the server's problem
+            pass
         if self.extra:
             try:
                 s.update(self.extra())
@@ -662,7 +740,8 @@ class Telemetry:
             with self.lock:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                          "disk_read_mb", "tok_s", "prefill_tok_s_mean",
+                          "board_cpu_temp", "board_dimm_temp", "board_amb_temp", "board_fan_rpm"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._stop.wait(1.0)

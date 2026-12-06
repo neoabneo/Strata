@@ -135,6 +135,10 @@ const METRICS = [
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
+  {key: "cpuT", label: "CPU temp", icon: "thermometer", unit: "°C", series: "board_cpu_temp", tone: "warn"},
+  {key: "dimm", label: "DIMM temp", icon: "memory", unit: "°C", series: "board_dimm_temp", tone: "warn"},
+  {key: "amb", label: "Ambient", icon: "activity", unit: "°C", series: "board_amb_temp", tone: "info"},
+  {key: "fan", label: "Card fan", icon: "refresh", unit: "rpm", series: "board_fan_rpm", tone: "info"},
 ];
 $("metrics").innerHTML = METRICS.map((m) => `
   <div class="st-card metric-card"><div class="st-metric">
@@ -152,15 +156,33 @@ $("metrics").innerHTML = METRICS.map((m) => `
         stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>
   </div></div>`).join("");
 
-function spark(id, values, max) {
+function spark(id, values, max, gap) {
   const svg = $(id);
-  const v = (values || []).map((x) => (x == null ? 0 : x));
-  if (v.length < 2) { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); return; }
-  const top = Math.max(max || 0, ...v, 1);
-  const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
-  const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
+  const v = (values || []).map((x) => (x == null ? (gap ? null : 0) : x));   // gap: draw a hole, not a reading of 0
+  const real = v.filter((x) => x != null);
+  const blank = () => { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); };
+  if (real.length < 2) { blank(); return; }
+  const top = Math.max(max || 0, ...real, 1);
+  const x = (i) => ((i / (v.length - 1)) * 100).toFixed(2);
+  const y = (n) => (30 - (n / top) * 26).toFixed(2);
+  const runs = [];
+  for (let i = 0; i < v.length; i++) {
+    if (v[i] === null) continue;
+    const run = [i];
+    while (i + 1 < v.length && v[i + 1] !== null) run.push(++i);
+    runs.push(run);
+  }
+  // Every stretch of samples closes its own fill back to the baseline.  One path closed over the whole series would
+  // carry the fill diagonally across a hole and paint the empty stretch underneath it.
+  let line = "", fill = "";
+  for (const r of runs) {
+    const pts = r.map((i) => `${x(i)},${y(v[i])}`);
+    const run = pts.map((p, k) => `${k ? "L" : "M"}${p}`).join("");
+    line += run;
+    if (pts.length > 1) fill += `${run}L${x(r[r.length - 1])},32L${x(r[0])},32Z`;
+  }
   svg.querySelector(".line").setAttribute("d", line);
-  svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
+  svg.querySelector(".area").setAttribute("d", fill);
 }
 function setMetric(key, value, unit, sub) {
   $(`mv-${key}`).innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
@@ -463,7 +485,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
 
-  // the eight cards
+  // the cards
   const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
             live.state === "generating" ? "Decode now" : last ? "Decode last request" : "Decode");
@@ -503,6 +525,27 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
               hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
   }
   spark("sp-disk", h.disk_read_mb);
+
+  // what the board's own fan controller sees - the temperatures its law acts on and the fan on the card's header
+  const boardNote = st.board_source ? "no reading from that sensor" : "no board fan controller running";
+  const cpuSeen = [["law", hw.board_cpu_used], ["SMM", hw.board_cpu_temp], ["alt", hw.board_cpu_alt]].filter((p) => p[1] != null);
+  const cpuNow = cpuSeen.length ? Math.max(...cpuSeen.map((p) => p[1])) : null;
+  setMetric("cpuT", cpuNow == null ? null : fmt(cpuNow), "°C",
+            cpuNow == null ? boardNote
+            : cpuSeen.map(([name, n]) => `${name === "SMM" && hw.board_cpu_idx != null ? `SMM${hw.board_cpu_idx}` : name} ${fmt(n)}°`).join(" · "));
+  spark("sp-cpuT", h.board_cpu_temp, 90, true);
+  setMetric("dimm", hw.board_dimm_temp == null ? null : fmt(hw.board_dimm_temp), "°C",
+            hw.board_dimm_temp == null ? boardNote : "hottest DIMM sensor");
+  spark("sp-dimm", h.board_dimm_temp, 85, true);
+  setMetric("amb", hw.board_amb_temp == null ? null : fmt(hw.board_amb_temp), "°C",
+            hw.board_amb_temp == null ? boardNote : "intake air");
+  spark("sp-amb", h.board_amb_temp, 40, true);
+  setMetric("fan", hw.board_fan_rpm == null ? null : fmt(hw.board_fan_rpm), "rpm",
+            hw.board_fan_rpm == null ? boardNote
+            : `${hw.board_mode === "hold" ? "law holds the header" : "firmware owns it"} · asked ${hw.board_fan_gear || "?"}` +
+              ` · running ${hw.board_fan_reported || "?"}` +
+              (hw.board_gpu_temp == null ? "" : ` · card ${fmt(hw.board_gpu_temp)}°`));
+  spark("sp-fan", h.board_fan_rpm, 8500, true);
 
   // context fill: the running request, else the last one
   const ctx = eng.max_context || 0;
