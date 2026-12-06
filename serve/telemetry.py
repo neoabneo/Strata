@@ -9,9 +9,10 @@ A background thread samples once a second and keeps the last 60 readings of each
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
   the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.
 - Board: the fan controller's own published state - the CPU, DIMM and ambient temperatures its law acts on and the RPM
-  of every fan it steers (the card's header and the board's SYS1/SYS2/SYS3 headers, matched by name).  Read from the
-  file the controller writes (`/run/fan/state`, or `/sys/p100fan/state` where the law runs in the kernel), so the
-  numbers on the page and the decisions the fan took are comparable.  Absent on a machine that runs no such controller.
+  of every fan it steers (the card's header, the CPU header and the board's three system headers, matched by name).
+  Read from the file the controller writes (`/run/fan/state`, or `/sys/p100fan/state` where the law runs in the
+  kernel), so the numbers on the page and the decisions the fan took are comparable.  Absent on a machine that runs
+  no such controller.
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
@@ -552,9 +553,10 @@ class _BoardController:
              "fail": "board_feed_fails", "age_s": "board_feed_age_s"}
     GEARS = {0: "off", 1: "low", 2: "high", 3: "auto"}
     CARD_HEADER = "HDD1"        # the 5-pin HDD/PCIe header (SMM index 6) the card's cooling rides on
-    # The board's own headers too, matched by the name each controller prints: the two towers index them differently
-    # (the T5810 publishes SYS1/SYS2/SYS3 at 2/3/4, the T3610 at 1/2/3), so the index is read out, never assumed.
-    HEADERS = {CARD_HEADER: "", "SYS1": "_sys1", "SYS2": "_sys2", "SYS3": "_sys3"}
+    # The rest of the headers the controller steers, matched by the name each one prints: both towers publish the CPU
+    # header at index 0 but index SYS1/SYS2/SYS3 differently (the T5810 at 2/3/4, the T3610 at 1/2/3), so the index is
+    # read out of the state file, never assumed.
+    HEADERS = {CARD_HEADER: "", "CPU1": "_cpu1", "SYS1": "_sys1", "SYS2": "_sys2", "SYS3": "_sys3"}
 
     def source(self):
         """The controller whose state file is there, or None when this machine runs neither."""
@@ -608,6 +610,12 @@ class _BoardController:
                     out[f"board_fan{tag}_gear"] = kv.get("commanded")
                     out[f"board_fan{tag}_reported"] = self.GEARS.get(self._n(kv.get("status")), kv.get("status"))
                     out[f"board_fan{tag}_top"] = self._band(kv.get("nominal"))
+            # The number the tile and its own chart share, so a tile cannot show one source above a chart of another.
+            # Where the controller says which reading it steers on, that is it; the in-kernel law does not say, and
+            # there the hottest reading it has is what a cooling law reacts to.
+            hot = [n for n in (out.get("board_cpu_temp"), out.get("board_cpu_alt")) if n is not None]
+            used = out.get("board_cpu_used")
+            out["board_cpu_max"] = used if used is not None else (max(hot) if hot else None)
             return out
         return {}
 
@@ -754,7 +762,7 @@ class Telemetry:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean",
-                          "board_cpu_temp", "board_dimm_temp", "board_amb_temp",
+                          "board_cpu_max", "board_dimm_temp", "board_amb_temp", "board_fan_cpu1_rpm",
                           "board_fan_rpm", "board_fan_sys1_rpm", "board_fan_sys2_rpm", "board_fan_sys3_rpm"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
