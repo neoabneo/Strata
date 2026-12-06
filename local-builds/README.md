@@ -22,7 +22,7 @@ monitor-board-v1.sh / monitor-board-v2.sh  install the patched Monitor over an i
 | CPU code selected | `STRATA_PORTABLE=ON` (the AVX2 baseline) | `STRATA_ISA_FLOOR=avx` with `STRATA_PORTABLE=OFF` (the older-CPU build) |
 | CUDA kernels built | sm_60, sm_61, sm_70 + compute_70 virtual | sm_60 + compute_60 virtual |
 | Host compiler | gcc-13 / g++-13 | gcc-13 / g++-13 |
-| CUDA toolkit | 12.4 | 12.4, on the 5810: the 3610 has the driver only, no toolkit |
+| CUDA toolkit | 12.4 | none: the 3610 has the driver only, so its engine was compiled on the 5810 and moved across |
 | Engine program | `strata` 214 782 544 bytes, md5 `e14c2b26003f7bcbfa0b531bff1e2047` | `strata` 109 008 272 bytes, md5 `a052c8474366f39307c017a456447b35` |
 | Picture reader | `strata-vision` 307 134 000 bytes, md5 `b1828c345d6c478eb564983e13970cb4` | `strata-vision` 7 975 344 bytes, md5 `55fa81bd68a394f996cf7f2a87fbe7a9` |
 | Installed component | `strata` dated 2026-12-06 18:38, serving from the engine process started 2026-12-06 19:35 | `strata` dated 2026-12-05 02:44, serving from the engine process started 2026-12-06 09:54 |
@@ -102,8 +102,9 @@ which is what a portable AVX2 build should look like on this CPU. It also contai
 AVX-512 registers (`%zmm`), on a CPU whose `lscpu` flags show no AVX-512 - the same shape of finding as the 3610's gate
 above. `objdump -d` was run over the build's own `strata`, and the installed binary has the same md5 (`e14c2b26…`), so
 those are counts of the file that is actually running. What was measured about it: the engine names its own path in its
-log (`this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)`), it has
-served since 2026-12-06 19:35 without an illegal instruction, and the reader built in the same round has no `%zmm` line
+log (`this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)`), the engine
+process started 2026-12-06 19:35:22 is still the one serving, and its log, the server's log and the kernel journal hold
+no illegal instruction, while the reader built in the same round has no `%zmm` line
 at all (4 820 148 lines of disassembly, 16 616 of them using `%ymm`). Why those encodings sit in the engine image was
 not worked out; nothing here depends on them being absent.
 
@@ -114,8 +115,10 @@ not worked out; nothing here depends on them being absent.
 name has to be taken because the resolver looks the component up by its directory name. Rolling back is the reverse
 `mv` and a restart. The instance was restarted after that, not by the script.
 
-What is running, measured afterwards: `ls -l /proc/<engine pid>/exe` points at that component path and its md5 is
-`e14c2b26003f7bcbfa0b531bff1e2047`, and the Terminal's log names the same path in its `engine started:` line.
+What is running, measured again on 2026-12-06 after that: `ls -l /proc/159121/exe` (the engine process, started
+19:35:22) points at that component path and `md5sum /proc/159121/exe` is
+`e14c2b26003f7bcbfa0b531bff1e2047` - that md5 is the proof, since the swap deliberately kept the directory name, and
+the `engine started:` lines in `launch/iq3_xxs-200k.engine.log` only show that same unchanged path.
 
 Same-day completion speed through the server's own API - the same prompt ("List the integers from 1 to 400, one per
 line"), `max_tokens` 450, `temperature` 0, two runs before the swap and two after, on the same instance and model
@@ -138,7 +141,7 @@ engine over this one - the dated backup directory is the way back.
 
 Measured on 2026-12-06 from the binaries themselves:
 
-| | 3610, built here | 5810, built here | 5810, the upstream package (in the dated backup) |
+| | 3610, the one installed | 5810, built here | 5810, the upstream package (in the dated backup) |
 | --- | --- | --- | --- |
 | size | 7 975 344 bytes | 307 134 000 bytes | 155 423 528 bytes |
 | `readelf -d` NEEDED | libgomp, libstdc++, libm, libgcc_s, libc | libcudart.so.12, libcublas.so.12, **libcuda.so.1**, libstdc++, libm, libgcc_s, libc | the same seven |
@@ -147,10 +150,13 @@ Measured on 2026-12-06 from the binaries themselves:
 | AVX2-class `vfmadd231`, `vpbroadcastw`, `shlx`, `bzhi` | 0 / 0 / 0 / 0 | 0 / 170 / 23 / 0 | not measured |
 
 So the reader on the 3610 is CPU-only and holds no AVX2 instruction in the whole image, while both readers on the 5810
-link the CUDA runtime and the driver. The upstream build command was not recorded;
-`tools/vision/CMakeLists.txt:32,47-52` makes `STRATA_PORTABLE=ON` the default and turns AVX2 on with it, and `setup.py`
-is documented there as passing `-DSTRATA_PORTABLE=OFF` "which builds for the PC it runs on" - which is what the
-3610's CPU-only reader looks like. Ours records its own architectures (`BUILD.json`: `vision_archs "60;61;70"`) and is
+link the CUDA runtime and the driver. That 3610 file is dated 2026-12-06 09:51, later than every other file in its
+component (2026-12-05 02:44), and the package we built for that box contains no reader at all, so it was placed there
+separately; its build command was not recorded and no build tree for it is left on either box, which is why the row
+above records what the binary is rather than how it was made. The upstream 0.1.54 reader's build command was not
+recorded either; `tools/vision/CMakeLists.txt:32,47-52` makes `STRATA_PORTABLE=ON` the default and turns AVX2 on with
+it, and `setup.py` is documented there as passing `-DSTRATA_PORTABLE=OFF` "which builds for the PC it runs on".
+Ours records its own architectures (`BUILD.json`: `vision_archs "60;61;70"`) and is
 151 710 472 bytes bigger than the upstream one, which was not explained; what it changed is that the picture path is now
 built from the same source, flags and compiler as the engine next to it. It is also a drop-in: the component's
 `engine-component.json` lists six files and does not list `strata-vision`, and the Terminal still starts the reader
