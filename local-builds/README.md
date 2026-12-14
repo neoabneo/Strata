@@ -13,6 +13,8 @@ Every number below was measured by us on the two boxes named, on 2026-12-05 and 
 5810/deploy-5810-component-v1.sh         put that package where the resolver looks, keeping the old one as a backup
 5810/start-strata.sh                     the flags this instance is started with
 5810/end-strata.sh                       its stop half: drain the instance `launch` named, by that name
+5810/strata-iq3.service                  the 5810's boot unit, the same shape the 3610 runs
+5810/install-strata-unit-v1.sh           install that unit, start once, enable only if the start worked
 monitor-board-v1.sh / -v2.sh / -v3.sh / -v4.sh  install the patched Monitor over an installed Terminal, md5-guarded
 ```
 
@@ -140,8 +142,8 @@ engine over this one - the dated backup directory is the way back.
 
 ### Starting and stopping the instance on the 5810
 
-Unlike the 3610, this box has no systemd unit for the instance (`systemctl list-unit-files | grep -i strata` finds
-none): it is started by `/home/nw/start-strata.sh`, whose flags are the ones listed at the top of this file.
+Until 2026-12-14 this box had no systemd unit for the instance (`systemctl list-unit-files | grep -i strata` found
+none): it was started by `/home/nw/start-strata.sh`, whose flags are the ones listed at the top of this file.
 `strata launch` names the instance it starts after the model and the context it was given - `launch-iq3_xxs-200k` here
 - so `5810/end-strata.sh` matches it by that name rather than by a pid, which is stale the moment the launcher or the
 terminal holding it closes, and prints `runtime status` first so the operator sees which instance is about to be
@@ -155,6 +157,46 @@ behind saying `stale owner_host_lost` while nothing is running, and `runtime sto
 (it printed `stopped` and exited 0 with no process to drain). And `start-strata.sh`'s `launch --restart` does not
 restart an instance that is already serving: observed returning rc=0 while the old instance kept serving, which is why
 a live restart goes through `strata runtime restart --profile launch-iq3_xxs-200k`.
+
+### The 5810's boot unit, installed 2026-12-14
+
+The reason the box needed one is the gap the paragraph above leaves open: an instance started by `launch` does not come
+back on its own. The 5810 rebooted at 2026-12-13 23:17:59 (`uptime -s`), and read afterwards its runtime said `stopped`
+with nothing listening on 8080 and no engine process - the instance we had left serving on 2026-12-06 was simply gone.
+
+`5810/strata-iq3.service` is the 3610's unit - read verbatim off that box with `systemctl cat strata-iq3.service` -
+with three differences, each one deliberate and named: the `Description` says V100 because that is the card on this
+box; `After=` also lists `fan.service`, which exists only here (this tower's cooling law is a userspace daemon, the
+3610's is in-kernel), so a 200K model load is ordered after the governor rather than alongside it; and the comments
+below the header. Everything else matches byte for byte in shape: `Type=oneshot` + `RemainAfterExit=yes`,
+`runtime start --profile launch-iq3_xxs-200k --wait 1800` as `ExecStart`, `runtime stop` on the same profile as
+`ExecStop`, `TimeoutStartSec=2000` above that ceiling and `TimeoutStopSec=90`, the same `User`/`Group`/
+`WorkingDirectory`/`HOME`/`USER`/`PATH`, `WantedBy=multi-user.target`.
+
+`RemainAfterExit` is the habit worth knowing before using it. The instance is not a child of the unit, so the unit is
+`active` only in the bookkeeping sense; stop the instance out of band with `end-strata.sh` and systemd still calls the
+unit active, which makes `systemctl start` a no-op and `systemctl restart` the command that really re-runs `ExecStart`.
+The other direction is worth knowing too, because it is the good half: the host, the reader and the engine were all
+still inside `/sys/fs/cgroup/system.slice/strata-iq3.service` (measured: pids 16930, 16933, 16942, 16952), so
+`systemctl stop` leaves nothing behind holding the card.
+
+Installed at 03:50:11 on 2026-12-14 through `5810/install-strata-unit-v1.sh`, md5 `158dac2ddb955e1250dabcaf0f8b4ff4`
+on the staged file and on `/etc/systemd/system/strata-iq3.service` (the installer prints both, and it printed
+`none` for units matching `strata` before the install, so nothing was overwritten). Measured in the order it ran:
+`systemctl start` rc=0 → `active`, `Result=success`, `ExecMainStatus=0`, `NRestarts=0`, `0.0.0.0:8080` listening, and
+`/health` answering `status ok` for `qwen3.8-flash-next-iq3_xxs` at 204 800 ctx with `images: true`; `md5sum
+/proc/16952/exe` = `e14c2b26003f7bcbfa0b531bff1e2047`, the engine built here, and `/proc/16942/exe` =
+`b1828c345d6c478eb564983e13970cb4`, the 307 MB reader from the table below; then `systemctl stop` rc=0 → `inactive`,
+8080 closed, no `components/engine` process, `runtime status` printing `stopped`; then `systemctl start` again from
+that stopped state, which is the shape a boot takes, rc=0 with `/health` `status ok` and `/proc/18080/exe` the same
+`e14c2b26…`. `systemctl enable` created `multi-user.target.wants/strata-iq3.service` and `is-enabled` reads `enabled`.
+`/metrics` from that instance carried all 37 `board_*` keys, which also needed the cooling daemon to be live - it was
+not, for a reason recorded in `fan/README.md`: that box had booted a new kernel with no DKMS build of the fan module
+for it, so the board tiles had nothing to read.
+
+What is still unproven is the same thing unproven on the 3610: an actual cold boot with the unit enabled. Start and
+stop from a stopped profile are measured above; the boot itself needs the owner to reboot the box, which on a wifi-only
+tower is their call to schedule.
 
 ## The picture reader is a different program on each box
 

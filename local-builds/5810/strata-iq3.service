@@ -1,0 +1,34 @@
+# /etc/systemd/system/strata-iq3.service — the 5810's Strata boot entry, the same shape the T3610 runs.
+#
+# `runtime start` rather than `launch`: launch keeps a watcher that dies with the terminal that ran it, and a boot has
+# no terminal.  runtime start writes its own host + serve pair and returns once the instance answers, so a oneshot is
+# the right type here, and RemainAfterExit keeps the unit `active` to describe an instance that systemd no longer has
+# as a child.
+#
+# Type=oneshot + RemainAfterExit has one habit worth knowing: stopping the instance out of band (end-strata.sh, or
+# `strata runtime stop`) leaves this unit active, so a following `systemctl start` is a no-op.  `systemctl restart` is
+# the command that actually re-runs ExecStart.
+
+[Unit]
+Description=Strata qwen3.8-flash-next IQ3_XXS 200K on the Tesla V100
+Wants=network-online.target
+After=network-online.target nvidia-persistenced.service fan.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=nw
+Group=nw
+WorkingDirectory=/home/nw
+Environment=HOME=/home/nw
+Environment=USER=nw
+Environment=PATH=/home/nw/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 1800 is the CLI's own MAX_START_WAIT; a profile's recorded engine_ready_s describes a previous launch, not this one,
+# so the ceiling is what bounds the wait, and TimeoutStartSec sits above it rather than below.
+ExecStart=/home/nw/.local/bin/strata runtime start --profile launch-iq3_xxs-200k --wait 1800
+ExecStop=/home/nw/.local/bin/strata runtime stop --profile launch-iq3_xxs-200k
+TimeoutStartSec=2000
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
